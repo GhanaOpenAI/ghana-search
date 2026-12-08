@@ -710,6 +710,18 @@
       font-size: 13.5px;
     }
     .footer-github-link:hover { text-decoration: underline; }
+    .stats-grid { display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap:12px; margin: 8px 0 20px; }
+    .stat-card { background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:14px; }
+    .stat-label { font-size:11px; color:var(--text-muted); font-weight:700; text-transform:uppercase; letter-spacing:.04em; margin-bottom:6px; }
+    .stat-value { font-size:24px; font-weight:800; color:var(--text-heading); }
+    .stats-chart { display:flex; align-items:flex-end; gap:6px; height:180px; padding:12px; border:1px solid var(--border); border-radius:8px; background:#fff; margin:10px 0 18px; overflow-x:auto; }
+    .bar-wrap { display:flex; flex-direction:column; align-items:center; gap:6px; min-width:28px; flex:1; }
+    .bar { width:100%; max-width:36px; min-height:2px; background:#0ea5e9; border-radius:4px 4px 0 0; }
+    .bar-label { font-size:10px; color:var(--text-muted); white-space:nowrap; }
+    .stats-table { width:100%; border-collapse:collapse; font-size:13px; }
+    .stats-table th,.stats-table td { text-align:left; padding:8px 6px; border-bottom:1px solid var(--border); vertical-align:top; }
+    .stats-table th { color:var(--text-muted); font-size:11px; text-transform:uppercase; letter-spacing:.04em; }
+    @media (max-width: 768px){ .stats-grid{grid-template-columns:repeat(2,minmax(0,1fr));} }
   </style>
 </head>
 <body>
@@ -721,6 +733,7 @@
         <img src="/static/images/ghana-search-logo.png" alt="Ghana Search" class="brand-logo-img">
       </a>
       <div class="nav-actions">
+        <button class="nav-btn" onclick="openStatsModal(true)">Usage stats</button>
         <button class="nav-btn" onclick="openEndpointsModal()">API Endpoints</button>
         <a href="https://github.com/GhanaOpenAI/ghana-search" target="_blank" class="nav-btn">GitHub Docs →</a>
       </div>
@@ -858,6 +871,46 @@ curl -X POST https://search.ghanaopenai.org/api/location/lookup \
     </div>
   </div>
 
+  <!-- Modal for Usage Stats -->
+  <div id="modal-stats" class="modal-overlay" onclick="closeStatsModal(event)">
+    <div class="modal-box" style="max-width: 920px;" onclick="event.stopPropagation()">
+      <div class="modal-top">
+        <div class="modal-h">Usage stats</div>
+        <button style="background:none; border:none; font-size:22px; cursor:pointer;" onclick="closeStatsModal()">&times;</button>
+      </div>
+      <div style="color: var(--text-muted); font-size: 13px; margin-bottom: 14px;">Traffic and search usage over time.</div>
+      <div id="stats-loading" style="font-size:13px; color:var(--text-muted); padding:10px 0;">Loading...</div>
+      <div id="stats-body" style="display:none;">
+        <div class="stats-grid">
+          <div class="stat-card"><div class="stat-label">Total searches</div><div class="stat-value" id="stat-total">0</div></div>
+          <div class="stat-card"><div class="stat-label">Searches today</div><div class="stat-value" id="stat-today">0</div></div>
+          <div class="stat-card"><div class="stat-label">Avg latency</div><div class="stat-value" id="stat-latency">0 ms</div></div>
+          <div class="stat-card"><div class="stat-label">Cache hit rate</div><div class="stat-value" id="stat-cache">0%</div></div>
+        </div>
+
+        <strong style="font-size: 13px;">Daily traffic (last 30 days)</strong>
+        <div id="stats-chart" class="stats-chart"></div>
+
+        <div style="display:grid; grid-template-columns: 1fr 1fr; gap:16px;">
+          <div>
+            <strong style="font-size: 13px;">Top queries/topics</strong>
+            <table class="stats-table" style="margin-top:8px;">
+              <thead><tr><th>Topic</th><th>Count</th></tr></thead>
+              <tbody id="stats-topics"></tbody>
+            </table>
+          </div>
+          <div>
+            <strong style="font-size: 13px;">Recent searches</strong>
+            <table class="stats-table" style="margin-top:8px;">
+              <thead><tr><th>Time</th><th>Query</th><th>ms</th></tr></thead>
+              <tbody id="stats-recent"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Standard Comfortable Footer with Ghana Open AI Logo -->
   <footer>
     <div class="footer-inner">
@@ -893,6 +946,77 @@ curl -X POST https://search.ghanaopenai.org/api/location/lookup \
     }
     function closeEndpointsModal(e) {
       document.getElementById('modal-endpoints').style.display = 'none';
+    }
+
+    function closeStatsModal(e) {
+      document.getElementById('modal-stats').style.display = 'none';
+      if (window.location.pathname === '/stats') {
+        history.pushState({}, '', '/');
+      }
+    }
+
+    async function openStatsModal(pushState) {
+      if (pushState) {
+        const url = new URL(window.location.href);
+        url.pathname = '/stats';
+        history.pushState({stats:true}, '', url);
+      }
+      const modal = document.getElementById('modal-stats');
+      const loading = document.getElementById('stats-loading');
+      const body = document.getElementById('stats-body');
+      modal.style.display = 'flex';
+      loading.style.display = 'block';
+      loading.innerText = 'Loading...';
+      body.style.display = 'none';
+      try {
+        const res = await fetch(`${BACKEND_URL}/api/analytics/stats`);
+        const data = await res.json();
+        document.getElementById('stat-total').innerText = (data.total_queries || 0).toLocaleString();
+        document.getElementById('stat-today').innerText = (data.queries_today || 0).toLocaleString();
+        document.getElementById('stat-latency').innerText = `${Math.round(data.avg_latency_ms || 0)} ms`;
+        document.getElementById('stat-cache').innerText = `${data.cache_hit_rate_pct || 0}%`;
+
+        const daily = data.daily_traffic || [];
+        const chart = document.getElementById('stats-chart');
+        if (!daily.length) {
+          chart.innerHTML = '<div style="color:var(--text-muted);font-size:13px;">No traffic yet.</div>';
+        } else {
+          const max = Math.max(...daily.map(d => d.queries || 0), 1);
+          chart.innerHTML = daily.map(d => {
+            const h = Math.max(2, Math.round(((d.queries || 0) / max) * 140));
+            const label = String(d.day || '').slice(5);
+            return `<div class="bar-wrap" title="${d.day}: ${d.queries} searches">
+              <div style="font-size:10px;color:var(--text-muted);">${d.queries}</div>
+              <div class="bar" style="height:${h}px"></div>
+              <div class="bar-label">${label}</div>
+            </div>`;
+          }).join('');
+        }
+
+        const topics = (data.trending_topics || []).slice(0, 10);
+        document.getElementById('stats-topics').innerHTML = topics.length
+          ? topics.map(t => `<tr><td>${escapeHtml(t.topic || '')}</td><td>${t.count || 0}</td></tr>`).join('')
+          : '<tr><td colspan="2" style="color:var(--text-muted);">No data yet.</td></tr>';
+
+        const recent = (data.recent_queries || []).slice(0, 10);
+        document.getElementById('stats-recent').innerHTML = recent.length
+          ? recent.map(r => `<tr><td style="white-space:nowrap;">${escapeHtml(String(r.timestamp || '').replace('T',' ').slice(0,16))}</td><td>${escapeHtml(r.query || '')}</td><td>${Math.round(r.latency_ms || 0)}</td></tr>`).join('')
+          : '<tr><td colspan="3" style="color:var(--text-muted);">No searches yet.</td></tr>';
+
+        loading.style.display = 'none';
+        body.style.display = 'block';
+      } catch (err) {
+        loading.innerText = `Could not load stats: ${err.message}`;
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function resetToHome(e) {
@@ -1266,6 +1390,15 @@ curl -X POST https://search.ghanaopenai.org/api/location/lookup \
     document.getElementById('query-input').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') executeSearch();
     });
+
+    window.addEventListener('popstate', () => {
+      if (window.location.pathname === '/stats') openStatsModal(false);
+      else document.getElementById('modal-stats').style.display = 'none';
+    });
+
+    if (window.location.pathname === '/stats') {
+      openStatsModal(false);
+    }
   </script>
 </body>
 </html>

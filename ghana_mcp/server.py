@@ -858,6 +858,15 @@ if os.path.isdir(static_dir):
                 return HTMLResponse(content=f.read())
         return HTMLResponse("<h1>Ghana Search Server</h1>")
 
+    @app.get("/stats", response_class=HTMLResponse)
+    @app.head("/stats")
+    async def serve_stats():
+        index_path = os.path.join(static_dir, "index.html")
+        if os.path.exists(index_path):
+            with open(index_path, "r", encoding="utf-8") as f:
+                return HTMLResponse(content=f.read())
+        return HTMLResponse("<h1>Ghana Search Server</h1>")
+
     @app.get("/favicon.ico")
     async def serve_favicon():
         favicon_path = os.path.join(static_dir, "images", "favicon.ico")

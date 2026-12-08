@@ -212,6 +212,27 @@ class AnalyticsEngine:
                     "client": row["client_type"],
                 })
 
+            daily_rows = conn.execute(
+                """
+                SELECT date(timestamp) as day, COUNT(*) as queries,
+                       SUM(CASE WHEN cached = 1 THEN 1 ELSE 0 END) as cached_hits,
+                       ROUND(AVG(latency_ms), 1) as avg_latency_ms
+                FROM query_logs
+                WHERE timestamp >= date('now', '-30 day')
+                GROUP BY date(timestamp)
+                ORDER BY day ASC
+                """
+            ).fetchall()
+            daily_traffic = [
+                {
+                    "day": row["day"],
+                    "queries": row["queries"],
+                    "cached_hits": row["cached_hits"] or 0,
+                    "avg_latency_ms": row["avg_latency_ms"] or 0,
+                }
+                for row in daily_rows
+            ]
+
             all_chunks_rows = conn.execute(
                 "SELECT clean_chunks FROM query_logs ORDER BY id DESC LIMIT 500"
             ).fetchall()
@@ -240,6 +261,7 @@ class AnalyticsEngine:
                 "client_breakdown": clients,
                 "trending_topics": [{"topic": t[0], "count": t[1]} for t in trending_topics],
                 "recent_queries": recent_queries,
+                "daily_traffic": daily_traffic,
                 "dataset_file": self.dataset_path,
                 "dataset_size_kb": dataset_size_kb,
             }
