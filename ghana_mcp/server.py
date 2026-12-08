@@ -361,9 +361,16 @@ def ghana_location_info(
 async def lifespan(app: FastAPI):
     """Manage application startup and shutdown lifecycle cleanly."""
     await analytics.start()
-    pass
+    def _warm():
+        try:
+            if chunk_index.available:
+                chunk_index._load()
+                chunk_index._ensure_model()
+                chunk_index.encode_query("ghana")
+        except Exception:
+            pass
+    asyncio.create_task(asyncio.to_thread(_warm))
     yield
-    pass
     await analytics.stop()
 
 
@@ -405,7 +412,7 @@ class SearchRequest(BaseModel):
 
 @app.post("/api/search")
 async def api_search_post(req: SearchRequest = Body(...)):
-    """REST API endpoint taking raw text input (enforces strict 4.0s timeout budget)."""
+    """REST API endpoint taking raw text input (offline chunk index)."""
     nlp_data = extract_search_terms(req.text)
     try:
         results = await asyncio.to_thread(
@@ -441,7 +448,7 @@ async def api_search_get(
     top_k: int = Query(50, ge=1, le=500),
     rerank: bool = Query(True),
 ):
-    """GET REST endpoint for quick URL queries (enforces strict 4.0s timeout budget)."""
+    """GET REST endpoint for quick URL queries (offline chunk index)."""
     input_str = text or query or ""
     cat_list = [c.strip() for c in categories.split(",")] if categories else None
     try:
@@ -480,7 +487,7 @@ class LocationLookupRequest(BaseModel):
 
 @app.post("/api/business/search")
 async def api_business_search(req: BusinessSearchRequest = Body(...)):
-    """Search Ghana Business Directory & Yellow Pages for companies or product suppliers (enforces strict 4.0s timeout)."""
+    """Search Ghana Business Directory & Yellow Pages for companies or product suppliers (offline index)."""
     try:
         results = await asyncio.to_thread(
             _execute_search,
@@ -817,7 +824,7 @@ async def api_health():
         "offline_records": search_cache.get_url_cache_stats()["total_permanent_urls"],
         "workers": int(os.environ.get("WEB_CONCURRENCY", min(4, max(1, os.cpu_count() or 1)))),
         "cpu_cores": os.cpu_count(),
-        "default_max_wait_seconds": 4.0,
+        "default_max_wait_seconds": 45.0,
         "evaluation_dataset": "Enabled (JSONL export)",
         "index_repo": "ghanaopenai/ghana-search-index",
         "organization": "Ghana Open AI",

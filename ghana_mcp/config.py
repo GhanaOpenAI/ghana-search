@@ -12,7 +12,7 @@ SERVER_PORT = int(os.environ.get("PORT", "8080"))
 
 USER_AGENT = "Ghana-Search-Offline/2.0"
 # Offline mode: no web provider timeouts/sockets needed.
-MAX_SEARCH_SECONDS = 4.0
+MAX_SEARCH_SECONDS = 45.0
 PROVIDER_TIMEOUT = 0.0
 DEFAULT_TIMEOUT = 0.0
 

@@ -1179,16 +1179,12 @@ curl -X POST https://search.ghanaopenai.org/api/location/lookup \
       const controller = new AbortController();
       const abortTimer = setTimeout(() => {
         controller.abort();
-      }, 5000);
+      }, 45000);
 
       const t0 = performance.now();
       const clockInterval = setInterval(() => {
         const curElapsed = (performance.now() - t0) / 1000;
-        if (curElapsed >= 4.0) {
-          telemetryTime.innerText = '4.0s';
-        } else {
-          telemetryTime.innerText = `${curElapsed.toFixed(1)}s`;
-        }
+        telemetryTime.innerText = `${curElapsed.toFixed(1)}s`;
       }, 100);
 
       try {
@@ -1212,7 +1208,7 @@ curl -X POST https://search.ghanaopenai.org/api/location/lookup \
 
         clearTimeout(abortTimer);
         clearInterval(clockInterval);
-        const elapsed = Math.min(4.0, (performance.now() - t0) / 1000).toFixed(2);
+        const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
         telemetryTime.innerText = `${elapsed}s`;
 
         allRecords = searchData.results || [];
@@ -1260,8 +1256,7 @@ curl -X POST https://search.ghanaopenai.org/api/location/lookup \
         clearInterval(clockInterval);
         btn.disabled = false;
         if (err.name === 'AbortError') {
-          telemetryTime.innerText = '4.0s';
-          telemetryMsg.innerText = 'Search reached 4.0s timeout limit. No results returned within 4.0 seconds.';
+          telemetryMsg.innerText = 'Search timed out. Please try again.';
         } else {
           telemetryMsg.innerText = `Search error: ${err.message}`;
         }
