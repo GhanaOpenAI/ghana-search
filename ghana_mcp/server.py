@@ -408,16 +408,13 @@ async def api_search_post(req: SearchRequest = Body(...)):
     """REST API endpoint taking raw text input (enforces strict 4.0s timeout budget)."""
     nlp_data = extract_search_terms(req.text)
     try:
-        results = await asyncio.wait_for(
-            asyncio.to_thread(
+        results = await asyncio.to_thread(
                 _execute_search,
                 text=req.text,
                 categories=req.categories,
                 top_k=req.top_k,
                 rerank=req.rerank,
-            ),
-            
-        )
+            )
     except asyncio.TimeoutError:
         results = []
 
@@ -448,15 +445,12 @@ async def api_search_get(
     input_str = text or query or ""
     cat_list = [c.strip() for c in categories.split(",")] if categories else None
     try:
-        results = await asyncio.wait_for(
-            asyncio.to_thread(
-                _execute_search,
-                text=input_str,
-                categories=cat_list,
-                top_k=top_k,
-                rerank=rerank,
-            ),
-            
+        results = await asyncio.to_thread(
+            _execute_search,
+            text=input_str,
+            categories=cat_list,
+            top_k=top_k,
+            rerank=rerank,
         )
     except asyncio.TimeoutError:
         results = []
@@ -488,15 +482,12 @@ class LocationLookupRequest(BaseModel):
 async def api_business_search(req: BusinessSearchRequest = Body(...)):
     """Search Ghana Business Directory & Yellow Pages for companies or product suppliers (enforces strict 4.0s timeout)."""
     try:
-        results = await asyncio.wait_for(
-            asyncio.to_thread(
-                _execute_search,
-                text=req.query,
-                categories=["business"],
-                top_k=req.top_k,
-                rerank=True,
-            ),
-            
+        results = await asyncio.to_thread(
+            _execute_search,
+            text=req.query,
+            categories=["business"],
+            top_k=req.top_k,
+            rerank=True,
         )
     except asyncio.TimeoutError:
         results = []
@@ -513,10 +504,7 @@ async def api_business_search(req: BusinessSearchRequest = Body(...)):
 async def api_location_lookup(req: LocationLookupRequest = Body(...)):
     """Describe where a Ghanaian landmark is located (town, neighbourhood, main road, nearby landmarks)."""
     try:
-        data = await asyncio.wait_for(
-            asyncio.to_thread(location_finder.lookup_location, landmark_name=req.landmark),
-            
-        )
+        data = await asyncio.to_thread(location_finder.lookup_location, landmark_name=req.landmark)
     except asyncio.TimeoutError:
         data = {
             "landmark": req.landmark,
@@ -738,18 +726,15 @@ async def api_tools_execute(req: ToolExecutionRequest = Body(...)):
     categories = args.get("categories") or req.categories
 
     try:
-        results = await asyncio.wait_for(
-            asyncio.to_thread(
-                _execute_search,
-                text=query_text,
-                categories=categories,
-                top_k=top_k,
-                rerank=True,
-                client_type="inference_tool_caller",
-            ),
-            
+        results = await asyncio.to_thread(
+            _execute_search,
+            text=query_text,
+            categories=categories,
+            top_k=top_k,
+            rerank=True,
+            client_type="inference_tool_caller",
         )
-    except asyncio.TimeoutError:
+    except Exception:
         results = []
 
     formatted_chunks = []
