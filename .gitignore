@@ -36,3 +36,11 @@ ENV/
 !ghana_mcp/data/entity_definitions.db
 session-*.md
 data/crawler*
+
+# Offline index artifacts (large, hosted on HF)
+ghana_mcp/data/ghana_search_corpus.jsonl
+ghana_mcp/data/chunk_index.npz
+ghana_mcp/data/chunk_index.npy
+ghana_mcp/data/chunk_index_ids.npz
+ghana_mcp/data/chunk_index_meta.db
+ghana_mcp/data/*.memmap

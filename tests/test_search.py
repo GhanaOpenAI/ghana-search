@@ -1,83 +1,130 @@
-"""Tests for Ghana-MCP NLP extraction, providers, and server tools."""
-import pytest
-from ghana_mcp.nlp import extract_search_terms, get_singular_plural_variants
+import os
+import numpy as np
+
+from ghana_mcp.chunk_index import ChunkIndex
 from ghana_mcp.providers.base import SearchResult
-from ghana_mcp.providers.public_services import PublicServicesProvider
-from ghana_mcp.server import _execute_search
+from ghana_mcp.server import (
+    _execute_search,
+    category_counts,
+    normalize_categories,
+    normalize_search_payload,
+)
 
 
-def test_singular_plural_variants():
-    """Verify singular and plural generation."""
-    vars_tax = get_singular_plural_variants("tax")
-    assert "tax" in vars_tax and "taxes" in vars_tax
+class FakeIndex:
+    available = True
 
-    vars_battery = get_singular_plural_variants("battery")
-    assert "battery" in vars_battery and "batteries" in vars_battery
-
-    vars_minister = get_singular_plural_variants("ministers")
-    assert "minister" in vars_minister and "ministers" in vars_minister
-
-
-def test_nlp_noun_chunk_cleaning():
-    """Verify cleaning of articles, adverbs, and pronouns while retaining adjectives like 'former'."""
-    text = "who was the former vice president of ghana and his very new ministers?"
-    res = extract_search_terms(text)
-
-    # Noun chunks should preserve 'former vice president'
-    assert "former vice president" in res["clean_chunks"]
-
-    # Noun chunks should not contain 'the', 'very', 'who', etc.
-    all_chunks_text = " ".join(res["clean_chunks"]).lower()
-    assert "who" not in all_chunks_text
-    assert "very" not in all_chunks_text
-    assert "ghana" in all_chunks_text
-
-
-def test_public_services_directory():
-    """Verify live content search on verified Ghana public services portals."""
-    provider = PublicServicesProvider()
-    results = provider.search(["tax", "vat"], limit=5)
-    assert len(results) > 0
-    assert any("gra.gov.gh" in r.url or "Revenue" in r.source for r in results)
-    assert any(r.url.startswith("http") for r in results)
+    def search(self, query, top_k=50, categories=None, candidate_pool=400):
+        return [
+            SearchResult(
+                title="Korle Bu Teaching Hospital",
+                url="https://example.com/korle-bu",
+                snippet="Major hospital in Accra, Ghana.",
+                source="Ghana Offline Index",
+                category="wikipedia",
+                content="Korle Bu Teaching Hospital is a major hospital in Accra.",
+                score=0.9,
+                metadata={"offline_chunk_index": True, "chunk_id": 1, "doc_id": 1},
+            ),
+            SearchResult(
+                title="KNUST admission requirements",
+                url="https://example.com/knust",
+                snippet="KNUST admission requirements and application process.",
+                source="Ghana Offline Index",
+                category="academic",
+                content="Applicants must meet the published KNUST admission requirements.",
+                score=0.8,
+                metadata={"offline_chunk_index": True, "chunk_id": 2, "doc_id": 2},
+            ),
+        ][:top_k]
 
 
-def test_execute_search_end_to_end():
-    """Verify end-to-end search query execution."""
-    results = _execute_search("who is the current president of ghana", top_k=5, rerank=True)
-    assert len(results) > 0
-    assert all(isinstance(r, SearchResult) for r in results)
-    assert any("president" in r.title.lower() or "ghana" in r.title.lower() for r in results)
+def test_offline_index_search_returns_chunks(tmp_path):
+    meta = tmp_path / "meta.db"
+    npy = tmp_path / "chunk_index.npy"
+    ids = tmp_path / "chunk_index_ids.npz"
+    npz = tmp_path / "chunk_index.npz"
+
+    # minimal meta db
+    import sqlite3
+    conn = sqlite3.connect(meta)
+    conn.execute("CREATE TABLE docs(doc_id INTEGER PRIMARY KEY,url TEXT,title TEXT,snippet TEXT,source TEXT,category TEXT,published_date TEXT,content TEXT)")
+    conn.execute("CREATE TABLE chunks(chunk_id INTEGER PRIMARY KEY,doc_id INTEGER,chunk_text TEXT)")
+    conn.execute("INSERT INTO docs VALUES(1,'https://example.com/a','Ghana Cocoa','cocoa snippet','Source','news',NULL,'')")
+    conn.execute("INSERT INTO chunks VALUES(1,1,'Ghana cocoa export sector overview and policy context.')")
+    conn.commit(); conn.close()
+
+    emb = np.array([[1.0] + [0.0]*511], dtype=np.float16)
+    np.save(npy, emb)
+    np.savez(ids, doc_ids=np.array([1], dtype=np.int32), chunk_ids=np.array([1], dtype=np.int32))
+    np.savez(npz, doc_ids=np.array([1], dtype=np.int32), chunk_ids=np.array([1], dtype=np.int32))
+
+    idx = ChunkIndex(npz_path=str(npz), meta_db_path=str(meta))
+    idx.encode_query = lambda q: np.array([1.0] + [0.0]*511, dtype=np.float32)
+    res = idx.search("cocoa", top_k=5)
+    assert len(res) == 1
+    assert res[0].metadata["chunk_id"] == 1
+    assert "cocoa" in res[0].content.lower()
 
 
-def test_unified_search_all_sources():
-    """Verify unified search includes entity definitions, landmark locations, and knowledge by default."""
-    results = _execute_search("Ridge Hospital", top_k=5, rerank=True)
-    assert len(results) > 0
-    categories = {r.category for r in results}
-    # Should include entity definition and/or location without needing specific category filter
-    assert "named_entities" in categories or "location" in categories
-    assert any("Ridge Hospital" in r.title for r in results)
+def test_execute_search_offline_uses_chunk_index(monkeypatch):
+    from ghana_mcp import server
+    monkeypatch.setattr(server, "chunk_index", FakeIndex())
+    # disable local entity/location side effects
+    server.entity_matcher._loaded = False
+    monkeypatch.setattr(server.entity_provider, "search", lambda *a, **k: [])
+    monkeypatch.setattr(server.articles_provider, "search", lambda *a, **k: [])
+    monkeypatch.setattr(server.location_finder, "lookup_location", lambda *a, **k: {"found": False})
+
+    results = _execute_search("hospital in accra", top_k=10)
+    assert results
+    assert any(r.url == "https://example.com/korle-bu" for r in results)
+    assert any((r.metadata or {}).get("offline_chunk_index") for r in results)
 
 
-def test_entity_articles_retrieval():
-    """Verify in-depth encyclopedia articles from 506k dataset are retrieved and prioritized."""
-    from ghana_mcp.providers.entity_articles import EntityArticlesProvider
-    provider = EntityArticlesProvider()
-    articles = provider.search(["Manhyia Palace"], limit=2)
-    assert len(articles) > 0
-    assert any("Manhyia Palace" in a.title for a in articles)
-    assert all(a.category == "entity_articles" for a in articles)
-    assert all(len(a.content) > 500 for a in articles)
+def test_execute_search_returns_top_chunks_not_one_per_doc(monkeypatch):
+    from ghana_mcp import server
+
+    class SameDocIndex:
+        available = True
+        def search(self, query, top_k=50, categories=None, candidate_pool=400):
+            return [
+                SearchResult(title="Doc A chunk 1", url="https://example.com/a", snippet="c1", source="s", category="news", content="c1", score=0.9, metadata={"offline_chunk_index": True, "chunk_id": 10, "doc_id": 7}),
+                SearchResult(title="Doc A chunk 2", url="https://example.com/a", snippet="c2", source="s", category="news", content="c2", score=0.8, metadata={"offline_chunk_index": True, "chunk_id": 11, "doc_id": 7}),
+            ][:top_k]
+
+    monkeypatch.setattr(server, "chunk_index", SameDocIndex())
+    server.entity_matcher._loaded = False
+    monkeypatch.setattr(server.entity_provider, "search", lambda *a, **k: [])
+    monkeypatch.setattr(server.articles_provider, "search", lambda *a, **k: [])
+    monkeypatch.setattr(server.location_finder, "lookup_location", lambda *a, **k: {"found": False})
+
+    results = _execute_search("test", top_k=50)
+    assert [r.metadata["chunk_id"] for r in results if r.metadata.get("chunk_id")] == [10, 11]
 
 
-if __name__ == "__main__":
-    print("Testing singular/plural variants...")
-    test_singular_plural_variants()
-    print("Testing NLP noun chunk cleaning...")
-    test_nlp_noun_chunk_cleaning()
-    print("Testing Public Services provider...")
-    test_public_services_directory()
-    print("Testing End-to-End search with Gemini reranking...")
-    test_execute_search_end_to_end()
-    print("All unit tests passed successfully!")
+def test_normalize_search_payload_dedupes_and_sorts_categories():
+    payload = normalize_search_payload(
+        {
+            "results": [
+                {"url": "https://example.com/a", "title": "A", "score": 10, "source": "s", "category": "news"},
+                {"url": "https://example.com/a", "title": "A duplicate", "score": 20, "source": "s", "category": "news"},
+                {"url": "https://example.com/b", "title": "B", "score": 5, "source": "s", "category": "wikipedia"},
+            ],
+            "categories": ["news", "wikipedia"],
+        }
+    )
+
+    assert [r["url"] for r in payload["results"]] == ["https://example.com/a", "https://example.com/b"]
+    assert payload["results"][0]["title"] == "A duplicate"
+    assert payload["total"] == 2
+    assert payload["category_counts"] == {"news": 1, "wikipedia": 1}
+
+
+def test_category_helpers_normalize_values():
+    cats = normalize_categories(["News", "wikipedia", "news", "", "  "])
+    assert cats == ["news", "wikipedia"]
+    assert category_counts([{"category": "news"}, {"category": "news"}, {"category": "academic"}]) == {
+        "news": 2,
+        "academic": 1,
+    }

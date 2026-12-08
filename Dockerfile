@@ -13,8 +13,12 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 COPY . .
 
-# Pre-download Ghana Entity Articles database (~438MB) during build for 100% offline-readiness
+# Pre-download Ghana Entity Articles database (~438MB) during build for offline entity lookups
 RUN python3 -c "from ghana_mcp.providers.entity_articles import ensure_entity_articles_db; ensure_entity_articles_db()"
+
+# Download prebuilt offline chunk index from Hugging Face (optional; set GHANA_SEARCH_INDEX_REPO to override)
+ARG GHANA_SEARCH_INDEX_REPO=ghanaopenai/ghana-search-index
+RUN python3 scripts/build_chunk_index.py download-index --repo ${GHANA_SEARCH_INDEX_REPO} --out-dir ghana_mcp/data || echo "WARNING: offline index not downloaded at build time; run scripts/build_chunk_index.py download-index"
 
 ENV PORT=8000
 ENV HOST=0.0.0.0

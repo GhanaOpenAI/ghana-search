@@ -76,59 +76,9 @@ class LocationFinderProvider:
                 "description": f"'{clean_name}' is not in the offline landmark cache yet. Query it once while online to permanently cache it.",
             }
 
-        # 3. Live Online Resolution (OpenStreetMap + Wikipedia Geosearch)
-        geo = self._geocode(clean_name)
-        if not geo:
-            return {
-                "landmark": clean_name,
-                "found": False,
-                "description": f"Could not locate '{clean_name}' in Ghana map records.",
-            }
-
-        name = geo.get("name") or clean_name
-        addr = geo.get("address", {})
-        lat = float(geo.get("lat", 0.0))
-        lon = float(geo.get("lon", 0.0))
-
-        town = addr.get("city") or addr.get("town") or addr.get("municipality") or addr.get("village") or ""
-        suburb = addr.get("suburb") or addr.get("neighbourhood") or addr.get("quarter") or ""
-        road = addr.get("road") or ""
-        district = addr.get("state_district") or addr.get("county") or ""
-        region = addr.get("state") or addr.get("region") or ""
-
-        # Construct location string
-        loc_components = []
-        if suburb:
-            loc_components.append(suburb)
-        if town and town != suburb:
-            loc_components.append(town)
-        if district and district not in (suburb, town):
-            loc_components.append(district)
-        if region:
-            loc_components.append(region)
-
-        location_summary = ", ".join(loc_components) if loc_components else "Ghana"
-
-        # Plain spoken descriptive sentences (no turns, no GPS jargon)
-        sentences = [f"**{name}** is located in {location_summary}."]
-        if road:
-            sentences.append(f"It is situated along or just off **{road}**.")
-
-        description_text = " ".join(sentences)
-
-        result = {
-            "landmark": name,
-            "found": True,
-            "town": town or suburb,
-            "suburb": suburb,
-            "road": road,
-            "district": district,
-            "region": region,
-            "coordinates": {"latitude": lat, "longitude": lon},
-            "description": description_text,
+        # Offline-only mode: no live geocoding. Use local cache/index only.
+        return {
+            "landmark": clean_name,
+            "found": False,
+            "description": f"'{clean_name}' was not found in the local offline landmark cache.",
         }
-
-        # 4. Save permanently into SQLite landmark_cache for offline and repeat lookups
-        search_cache.save_landmark(clean_name, result)
-
-        return result

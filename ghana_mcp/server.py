@@ -17,39 +17,24 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 import mcp.types as types
 
-from ghana_mcp.providers.news import NewsProvider
-from ghana_mcp.providers.wikipedia import WikipediaGhanaProvider
-from ghana_mcp.providers.academic import AcademicProvider
-from ghana_mcp.providers.public_services import PublicServicesProvider
-from ghana_mcp.providers.ghalii import GhaLIIProvider
-from ghana_mcp.providers.business import BusinessDirectoryProvider
 from ghana_mcp.providers.location_finder import LocationFinderProvider
 from ghana_mcp.providers.entity_definitions import EntityDefinitionsProvider
 from ghana_mcp.providers.entity_articles import EntityArticlesProvider
+from ghana_mcp.entity_matcher import entity_matcher
 from ghana_mcp.providers.base import SearchResult
-from ghana_mcp.reranker import reranker
 from ghana_mcp.nlp import extract_search_terms
 from ghana_mcp.analytics import analytics
 from ghana_mcp.cache import search_cache
-from ghana_mcp.hf_sync import hf_sync
-from ghana_mcp.config import SERVER_HOST, SERVER_PORT, MAX_SEARCH_SECONDS, PROVIDER_TIMEOUT
+from ghana_mcp.chunk_index import ChunkIndex
+from ghana_mcp.config import SERVER_HOST, SERVER_PORT
 
-# Initialize providers
-news_provider = NewsProvider()
-wiki_provider = WikipediaGhanaProvider()
-academic_provider = AcademicProvider()
-public_provider = PublicServicesProvider()
-ghalii_provider = GhaLIIProvider()
-business_provider = BusinessDirectoryProvider()
-location_finder = LocationFinderProvider()
+# Offline-only: no web providers, no external API calls at query time.
+location_finder = LocationFinderProvider()  # uses local landmark cache only
 entity_provider = EntityDefinitionsProvider()
 articles_provider = EntityArticlesProvider()
+chunk_index = ChunkIndex()
 
-# Offline Mode Flag (air-gapped / local cache operation)
-OFFLINE_MODE = (
-    os.environ.get("GHANA_SEARCH_OFFLINE", "").lower() in ("1", "true", "yes")
-    or "--offline" in sys.argv
-)
+OFFLINE_MODE = True
 
 # MCP Tool Annotations (All four hints explicitly declared for M8ven / OpenAI / Claude)
 MCP_TOOL_ANNOTATIONS = types.ToolAnnotations(
@@ -63,8 +48,8 @@ MCP_TOOL_ANNOTATIONS = types.ToolAnnotations(
 mcp = MCPServer(
     name="ghana-search",
     title="Ghana Search Engine",
-    description="Search Ghanaian local news, university thesis archives, government agencies, and Ghana Wikipedia with 24-hour caching and hybrid reranking.",
-    version="1.0.0",
+    description="Offline Ghana search over a local chunk-vector index (Model2Vec). No web calls.",
+    version="2.0.0",
 )
 
 
@@ -72,262 +57,185 @@ def _execute_search(
     text: str,
     categories: Optional[List[str]] = None,
     top_k: int = 50,
-    rerank: bool = True,
+    rerank: bool = True,  # kept for API compatibility; chunk index ranking is cosine
     max_wait_seconds: Optional[float] = None,
     client_type: str = "mcp_tool",
     user_agent: str = "",
 ) -> List[SearchResult]:
-    """Execute search across verified Ghanaian websites with 24-hour caching and evaluation logging."""
+    """Offline search: query local chunk index + local entity/location DBs."""
     if not text or not text.strip():
         return []
 
     import time
     start_time = time.perf_counter()
 
-    # 1. Extract clean noun phrases and entity nouns via spaCy
     nlp_data = extract_search_terms(text)
     primary_query = nlp_data.get("primary_query") or text.strip()
     clean_chunks = nlp_data.get("clean_chunks", [])
-    lemma_chunks = nlp_data.get("lemma_chunks", [])
     nouns = nlp_data.get("nouns", [])
-
-    # Unified default: searches across all verified sources (entity definitions, location, encyclopedia articles, knowledge, and business directory)
-    cats = categories or ["named_entities", "location", "entity_articles", "news", "wikipedia", "academic", "public_services", "business"]
-
-    # 2. Check 24-hour cache first (instant response for repeated queries)
-    cached_results = search_cache.get(text, cats, top_k)
-    if cached_results is not None:
-        latency_ms = (time.perf_counter() - start_time) * 1000.0
-        analytics.record_query_sync(
-            query_text=text,
-            clean_chunks=clean_chunks,
-            num_results=len(cached_results),
-            latency_ms=latency_ms,
-            cached=True,
-            client_type=client_type,
-            user_agent=user_agent,
-            categories=cats,
-            sources={r.source: 1 for r in cached_results},
-            top_results_summary=[
-                {"title": r.title, "url": r.url, "source": r.source}
-                for r in cached_results[:5]
-            ],
-        )
-        return cached_results
-
-    # Priority search terms: clean noun chunks first, followed by lemma chunks and individual nouns
     search_keywords = clean_chunks if clean_chunks else nouns
     if not search_keywords:
         search_keywords = [t for t in text.split() if len(t) > 1]
 
-    # Offline Mode: Search exclusively across local SQLite cache database with 0 network calls
-    if OFFLINE_MODE:
+    cats = categories or ["named_entities", "location", "entity_articles", "news", "wikipedia", "academic", "public_services", "business"]
+    local_cats = [c for c in cats if c not in ("named_entities", "location")]
+
+    featured_top: List[SearchResult] = []
+    matched_entities: List[str] = []
+    if "named_entities" in cats or "entity_articles" in cats:
+        matched_entities = entity_matcher.match_phrases(primary_query or text, top_k=5, min_score=0.30)
+        if not matched_entities:
+            fallback_defs = entity_provider.search(search_keywords, limit=3)
+            matched_entities = [d.metadata.get("phrase", d.title.replace(" (Ghanaian Entity Definition)", "")) for d in fallback_defs]
+        seen = set()
+        matched_entities = [m for m in matched_entities if m and not (m.lower() in seen or seen.add(m.lower()))]
+
+    if "named_entities" in cats:
+        defs = entity_provider.search([primary_query] + [text.strip()] + search_keywords + matched_entities, limit=1)
+        if defs:
+            defs[0].score = 500.0
+            defs[0].metadata = {**(defs[0].metadata or {}), "matched_entities": matched_entities[:5], "matcher": "semantic" if entity_matcher._loaded else "lexical"}
+            featured_top.append(defs[0])
+
+    if "location" in cats:
+        loc = location_finder.lookup_location(primary_query)
+        if loc and loc.get("found") and loc.get("coordinates"):
+            coords = loc["coordinates"]
+            featured_top.append(SearchResult(
+                title=f"[Location] {loc['landmark']}",
+                url=f"https://www.openstreetmap.org/?mlat={coords['latitude']}&mlon={coords['longitude']}#map=16/{coords['latitude']}/{coords['longitude']}",
+                snippet=loc["description"],
+                source="OpenStreetMap (Ghana)",
+                category="location",
+                content=loc["description"],
+                score=480.0,
+                metadata={"coordinates": coords, "type": "landmark_location"},
+            ))
+
+    if "entity_articles" in cats:
+        article_terms = list(dict.fromkeys([primary_query] + matched_entities + search_keywords))
+        ent_articles = articles_provider.search(article_terms, limit=2)
+        for i, a in enumerate(ent_articles):
+            a.score = 420.0 - (i * 5)
+            a.metadata = {**(a.metadata or {}), "matched_entities": matched_entities[:5]}
+        featured_top.extend(ent_articles)
+
+    ranked: List[SearchResult] = []
+    if local_cats and chunk_index.available:
+        try:
+            ranked = chunk_index.search(primary_query or text, top_k=max(top_k, 50), categories=local_cats, candidate_pool=max(top_k * 30, 1000))
+        except Exception:
+            ranked = []
+    elif local_cats:
+        # fallback: old local sqlite title cache (if present) for environments without built index
         offline_tokens = clean_chunks if clean_chunks else nouns
-        offline_cats = [c for c in cats if c not in ("named_entities", "location", "entity_articles")]
-        offline_candidates = search_cache.search_offline(offline_tokens, offline_cats, limit=top_k * 3) if offline_cats else []
+        ranked = search_cache.search_offline(offline_tokens, local_cats, limit=top_k * 3)[:top_k]
 
-        if rerank and offline_candidates:
-            ranked = reranker.rerank(
-                query=text,
-                keywords=search_keywords,
-                candidates=offline_candidates,
-                top_k=min(top_k, len(offline_candidates)),
-            )
-        else:
-            ranked = offline_candidates[:top_k]
+    # Top-scoring chunks irrespective of source/doc; dedupe exact chunk IDs only.
+    seen_chunk_ids = set()
+    merged: List[SearchResult] = []
+    for r in ranked:
+        cid = (r.metadata or {}).get("chunk_id")
+        if cid is not None:
+            if cid in seen_chunk_ids:
+                continue
+            seen_chunk_ids.add(cid)
+        merged.append(r)
+        if len(merged) >= max(top_k, 50):
+            break
+    # Add high-value local entity/location hits if not already present, then cap.
+    for r in featured_top:
+        key = (r.url or "").strip().rstrip("/") or f"{r.category}:{r.title.lower()}"
+        if any(((x.url or '').strip().rstrip('/') or f"{x.category}:{x.title.lower()}") == key for x in merged):
+            continue
+        merged.append(r)
+    merged = merged[:max(1, top_k)]
 
-        featured_top: List[SearchResult] = []
-        if "named_entities" in cats:
-            entity_defs = entity_provider.search(search_keywords, limit=1)
-            if entity_defs:
-                entity_defs[0].score = 500.0
-                featured_top.append(entity_defs[0])
-
-        if "location" in cats:
-            loc = location_finder.lookup_location(primary_query)
-            if loc and loc.get("found") and loc.get("coordinates"):
-                coords = loc["coordinates"]
-                featured_top.append(
-                    SearchResult(
-                        title=f"📍 {loc['landmark']} (Landmark Location)",
-                        url=f"https://www.openstreetmap.org/?mlat={coords['latitude']}&mlon={coords['longitude']}#map=16/{coords['latitude']}/{coords['longitude']}",
-                        snippet=loc["description"],
-                        source="OpenStreetMap (Ghana)",
-                        category="location",
-                        content=loc["description"],
-                        score=480.0,
-                        metadata=loc,
-                    ),
-                )
-
-        if "entity_articles" in cats:
-            ent_articles = articles_provider.search(search_keywords, limit=2)
-            featured_top.extend(ent_articles)
-
-        if featured_top:
-            ranked = (featured_top + [r for r in ranked if r.category not in ("named_entities", "location", "entity_articles")])[:top_k]
-
-        latency_ms = (time.perf_counter() - start_time) * 1000.0
+    latency_ms = (time.perf_counter() - start_time) * 1000.0
+    sources_count: Dict[str, int] = {}
+    for r in merged:
+        sources_count[r.source] = sources_count.get(r.source, 0) + 1
+    try:
         analytics.record_query_sync(
             query_text=text,
             clean_chunks=clean_chunks,
-            num_results=len(ranked),
+            num_results=len(merged),
             latency_ms=latency_ms,
             cached=False,
             client_type=client_type,
             user_agent=user_agent,
             categories=cats,
-            sources={r.source: 1 for r in ranked},
-            top_results_summary=[
-                {"title": r.title, "url": r.url, "source": r.source}
-                for r in ranked[:5]
-            ],
+            sources=sources_count,
+            top_results_summary=[{"title": r.title, "url": r.url, "source": r.source} for r in merged[:5]],
         )
-        return ranked
+    except Exception:
+        pass
+    return merged
 
-    candidates: List[SearchResult] = []
-    per_provider_limit = min(max(int(top_k * 0.15), 6), 10)
-    featured_top: List[SearchResult] = []
 
-    # 3. Authoritative Ghanaian entity definition (Single best match, 0ms SQLite lookup)
-    if "named_entities" in cats:
-        entity_defs = entity_provider.search(search_keywords, limit=1)
-        if entity_defs:
-            entity_defs[0].score = 500.0
-            featured_top.append(entity_defs[0])
 
-    # 4. Authoritative landmark positioning (0ms SQLite lookup or Nominatim geocoding)
-    if "location" in cats:
-        loc = location_finder.lookup_location(primary_query)
-        if loc and loc.get("found") and loc.get("coordinates"):
-            coords = loc["coordinates"]
-            featured_top.append(
-                SearchResult(
-                    title=f"📍 {loc['landmark']} (Landmark Location)",
-                    url=f"https://www.openstreetmap.org/?mlat={coords['latitude']}&mlon={coords['longitude']}#map=16/{coords['latitude']}/{coords['longitude']}",
-                    snippet=loc["description"],
-                    source="OpenStreetMap (Ghana)",
-                    category="location",
-                    content=loc["description"],
-                    score=480.0,
-                    metadata=loc,
-                )
-            )
+def _result_to_dict(result: SearchResult) -> Dict[str, Any]:
+    return {
+        "title": result.title,
+        "url": result.url,
+        "snippet": result.snippet,
+        "source": result.source,
+        "category": result.category,
+        "published_date": result.published_date,
+        "content": result.content,
+        "metadata": result.metadata,
+        "score": round(float(result.score), 2),
+    }
 
-    # 5. Authoritative in-depth Ghanaian entity encyclopedia articles (from 506k dataset)
-    if "entity_articles" in cats:
-        ent_articles = articles_provider.search(search_keywords, limit=2)
-        featured_top.extend(ent_articles)
 
-    # 6. Instantly pull matching pre-cached verified knowledge from local corpus (0ms SQLite lookup)
-    cached_cats = [c for c in cats if c not in ("named_entities", "location", "entity_articles")]
-    if cached_cats:
-        cached_candidates = search_cache.search_offline(search_keywords, cached_cats, limit=per_provider_limit * 2)
-        candidates.extend(cached_candidates)
+def normalize_categories(categories: Optional[List[str]]) -> List[str]:
+    out = []
+    seen = set()
+    for c in categories or []:
+        c = (c or "").strip().lower()
+        if not c or c in seen:
+            continue
+        seen.add(c)
+        out.append(c)
+    return out
 
-    # 6. Parallel asynchronous dispatch across all selected providers
-    tasks = []
-    if "news" in cats:
-        tasks.append(("news", lambda: news_provider.search(search_keywords, limit=per_provider_limit)))
-    if "wikipedia" in cats:
-        tasks.append(("wiki", lambda: wiki_provider.search(search_keywords, limit=min(per_provider_limit, 6))))
-    if "academic" in cats:
-        tasks.append(("academic", lambda: academic_provider.search(search_keywords, limit=per_provider_limit)))
-    if "public_services" in cats:
-        tasks.append(("public_services", lambda: public_provider.search(search_keywords, limit=per_provider_limit)))
-        tasks.append(("ghalii", lambda: ghalii_provider.search(search_keywords, limit=min(per_provider_limit, 6))))
-    if "business" in cats:
-        tasks.append(("business", lambda: business_provider.search(search_keywords, limit=per_provider_limit)))
 
-    from concurrent.futures import ThreadPoolExecutor, wait
-    executor = ThreadPoolExecutor(max_workers=len(tasks) or 1)
-    future_to_task = {executor.submit(fn): name for name, fn in tasks}
-    # Wait strictly up to provider budget (default 3.2s for web API, or custom budget up to 5.0s)
-    provider_budget = max_wait_seconds if max_wait_seconds is not None else PROVIDER_TIMEOUT
-    done, not_done = wait(future_to_task.keys(), timeout=provider_budget)
-    for future in done:
-        try:
-            res = future.result()
-            if res:
-                candidates.extend(res)
-        except Exception:
-            pass
-    # Shutdown without blocking for straggler workers
-    executor.shutdown(wait=False, cancel_futures=True)
+def category_counts(results: List[Dict[str, Any]]) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for r in results:
+        cat = (r.get("category") or "unknown").strip().lower()
+        counts[cat] = counts.get(cat, 0) + 1
+    return counts
 
-    # Deduplicate candidates by canonical URL and hydrate from permanent URL content cache
-    seen_urls = set()
-    unique_candidates: List[SearchResult] = []
-    sources_count: Dict[str, int] = {}
-    candidate_urls = [c.url for c in candidates if c.url]
 
-    # Tier 2: Batch check permanent URL content cache (0ms SQLite lookup)
-    permanent_cached_docs = search_cache.get_urls_batch(candidate_urls)
+def normalize_search_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    results = payload.get("results") or []
+    best: Dict[str, Dict[str, Any]] = {}
+    order = []
+    for r in results:
+        key = ((r.get("url") or "").strip().rstrip("/").lower() or f"{(r.get('category') or '').lower()}:{(r.get('title') or '').lower()}")
+        if key not in best:
+            best[key] = r
+            order.append(key)
+            continue
+        if float(r.get("score") or 0.0) > float(best[key].get("score") or 0.0):
+            best[key] = r
+    deduped = [best[k] for k in order]
+    deduped.sort(key=lambda x: float(x.get("score") or 0.0), reverse=True)
+    cats = normalize_categories(payload.get("categories"))
+    return {
+        **payload,
+        "results": deduped,
+        "total": len(deduped),
+        "categories": cats,
+        "category_counts": category_counts(deduped),
+    }
 
-    for c in candidates:
-        norm_url = c.url.strip().rstrip("/")
-        if norm_url and norm_url not in seen_urls:
-            seen_urls.add(norm_url)
-            # If this URL was permanently cached previously, hydrate full body content & metadata
-            if c.url in permanent_cached_docs:
-                cached_doc = permanent_cached_docs[c.url]
-                if not c.content and cached_doc.content:
-                    c.content = cached_doc.content
-                if not c.published_date and cached_doc.published_date:
-                    c.published_date = cached_doc.published_date
-                if cached_doc.metadata.get("pdf_url") and not c.metadata.get("pdf_url"):
-                    c.metadata["pdf_url"] = cached_doc.metadata["pdf_url"]
-            unique_candidates.append(c)
-            sources_count[c.source] = sources_count.get(c.source, 0) + 1
-        elif not norm_url and c.title not in seen_urls:
-            seen_urls.add(c.title)
-            unique_candidates.append(c)
-            sources_count[c.source] = sources_count.get(c.source, 0) + 1
 
-    effective_k = min(top_k, len(unique_candidates)) if len(unique_candidates) > 0 else top_k
-
-    # 4. 100% CPU Terminology Density & Recency Reranking
-    if rerank and unique_candidates:
-        ranked = reranker.rerank(
-            query=text,
-            keywords=search_keywords,
-            candidates=unique_candidates,
-            top_k=effective_k,
-        )
-    else:
-        ranked = unique_candidates[:effective_k]
-
-    # Prepend featured top results so entity definitions, locations, and in-depth articles are ALWAYS the top results for the API
-    if featured_top:
-        clean_ranked = [r for r in ranked if r.category not in ("named_entities", "location", "entity_articles")]
-        ranked = (featured_top + clean_ranked)[:top_k]
-
-    # Tier 2: Permanently store all unique documents per URL (title, content, date saved forever)
-    search_cache.set_urls_batch(unique_candidates)
-
-    # Tier 1: Store ranked query results in 24-hour cache
-    search_cache.set(text, cats, top_k, ranked)
-
-    # Record evaluation dataset & analytics non-blockingly
-    latency_ms = (time.perf_counter() - start_time) * 1000.0
-    analytics.record_query_sync(
-        query_text=text,
-        clean_chunks=clean_chunks,
-        num_results=len(ranked),
-        latency_ms=latency_ms,
-        cached=False,
-        client_type=client_type,
-        user_agent=user_agent,
-        categories=cats,
-        sources=sources_count,
-        top_results_summary=[
-            {"title": r.title, "url": r.url, "source": r.source}
-            for r in ranked[:5]
-        ],
-    )
-
-    return ranked
-
+def _as_text_content(result: Any) -> str:
+    if isinstance(result, (dict, list)):
+        return json.dumps(result, ensure_ascii=False, default=str)
+    return str(result)
 
 # --- MCP Tool Registrations ---
 
@@ -339,9 +247,9 @@ def ghana_search(
     categories: Optional[List[str]] = None,
     rerank: bool = True,
 ) -> str:
-    """Search all Ghanaian sources with a single query: named entity definitions (Ghana NLP), landmark locations & access roads (OpenStreetMap), 506k in-depth entity encyclopedia articles, government agencies, court rulings, university research, news, and business directories.
-    Takes free-form text input, queries local APIs and curated Ghanaian knowledge databases, and ranks results by relevance.
-    All searches strictly enforce a 4.0-second timeout budget across all providers.
+    """Search Ghana's offline knowledge index with a single query (no web calls).
+    Retrieves from a local chunk-vector index (Model2Vec potion-retrieval-32M) plus local entity/location databases.
+    Includes Ghana corpus content, entity definitions/articles, agencies, and other bundled offline records.
 
     Args:
         text: Natural language query (e.g. "Who is Mahama?", "Solar energy companies in Accra", "Where is Ridge Hospital?", "Ghana Revenue Authority VAT requirements", "KNUST battery research")
@@ -358,8 +266,7 @@ def ghana_news_search(
     text: str,
     top_k: int = 50,
 ) -> str:
-    """Search live Ghanaian online news outlets with verified public APIs (B&FT Online, 3News, Yen.com.gh, Citi Newsroom, GNA, Chronicle, GBN, Starr FM).
-    Extracts nouns via spaCy and returns articles ordered by relevance.
+    """Search offline Ghana news records from the local index (no web calls).
 
     Args:
         text: News search query or phrase (e.g. "Ghana cedi exchange rate and Bank of Ghana inflation update")
@@ -374,8 +281,7 @@ def ghana_academic_search(
     text: str,
     top_k: int = 50,
 ) -> str:
-    """Search Ghanaian university institutional repositories (KNUST, University of Ghana, UCC) for academic thesis abstracts.
-    Extracts key research terms via spaCy and returns abstracts with official handle links.
+    """Search offline Ghana academic records from the local index (no web calls).
 
     Args:
         text: Academic research topic (e.g. "renewable solar energy storage and battery technology")
@@ -390,7 +296,7 @@ def ghana_public_services_search(
     text: str,
     top_k: int = 50,
 ) -> str:
-    """Search 1,862 Ghanaian public sector institutions, ministries, departments, assemblies, and official service portals.
+    """Search offline Ghana public-services/government records from the local index (no web calls).
 
     Args:
         text: Government department or citizen service (e.g. "business registration, passport office, GRA tax filing")
@@ -405,7 +311,7 @@ def ghana_wikipedia_search(
     text: str,
     top_k: int = 50,
 ) -> str:
-    """Search Wikipedia with location and context set to Ghana for background history, leaders, and landmarks.
+    """Search offline Ghana Wikipedia records from the local index (no web calls).
 
     Args:
         text: Topic of interest (e.g. "Founding fathers of Ghana and 1992 constitution")
@@ -420,10 +326,7 @@ def ghana_business_directory(
     query: str,
     top_k: int = 15,
 ) -> str:
-    """Search the Ghana Business Directory & Yellow Pages for companies, commercial enterprises, shops, and services across all 16 regions of Ghana.
-    Works both ways:
-    1. Product / Commodity / Service Search: Pass what you are looking to buy or hire (e.g. 'solar panels', 'fertilizer', 'tractor parts', 'pharmacies in Kumasi', 'car batteries') to get a list of Ghanaian businesses that sell them with physical locations and phone contacts.
-    2. Business Name Lookup: Pass a company or provider name (e.g. 'Ernest Chemists', 'Solar 4 Ghana', 'Lawyer Gwira') to retrieve their profile, location, and contact numbers.
+    """Search offline Ghana business-directory records from the local index (no web calls).
 
     Args:
         query: Product, commodity, service, or business name to search for
@@ -458,9 +361,9 @@ def ghana_location_info(
 async def lifespan(app: FastAPI):
     """Manage application startup and shutdown lifecycle cleanly."""
     await analytics.start()
-    await hf_sync.start()
+    pass
     yield
-    await hf_sync.stop()
+    pass
     await analytics.stop()
 
 
@@ -513,7 +416,7 @@ async def api_search_post(req: SearchRequest = Body(...)):
                 top_k=req.top_k,
                 rerank=req.rerank,
             ),
-            timeout=MAX_SEARCH_SECONDS,
+            
         )
     except asyncio.TimeoutError:
         results = []
@@ -553,7 +456,7 @@ async def api_search_get(
                 top_k=top_k,
                 rerank=rerank,
             ),
-            timeout=MAX_SEARCH_SECONDS,
+            
         )
     except asyncio.TimeoutError:
         results = []
@@ -593,7 +496,7 @@ async def api_business_search(req: BusinessSearchRequest = Body(...)):
                 top_k=req.top_k,
                 rerank=True,
             ),
-            timeout=MAX_SEARCH_SECONDS,
+            
         )
     except asyncio.TimeoutError:
         results = []
@@ -612,7 +515,7 @@ async def api_location_lookup(req: LocationLookupRequest = Body(...)):
     try:
         data = await asyncio.wait_for(
             asyncio.to_thread(location_finder.lookup_location, landmark_name=req.landmark),
-            timeout=MAX_SEARCH_SECONDS,
+            
         )
     except asyncio.TimeoutError:
         data = {
@@ -844,7 +747,7 @@ async def api_tools_execute(req: ToolExecutionRequest = Body(...)):
                 rerank=True,
                 client_type="inference_tool_caller",
             ),
-            timeout=MAX_SEARCH_SECONDS,
+            
         )
     except asyncio.TimeoutError:
         results = []
@@ -911,7 +814,7 @@ async def api_analytics_dataset(
 @app.post("/api/analytics/backup-hf")
 async def api_backup_hf():
     """Trigger an immediate background backup push of the permanent URL cache to Hugging Face."""
-    result = await asyncio.to_thread(hf_sync.push_to_huggingface)
+    result = {'status':'disabled','message':'Offline mode: HF sync disabled in server runtime'}
     return result
 
 
@@ -923,7 +826,7 @@ async def api_health():
         "service": "ghana-search",
         "version": "1.0.0",
         "nlp_engine": "spaCy (en_core_web_sm)",
-        "reranker": "100% CPU Title-Only & Recent-First Ranker (Zero GPU / 0MB VRAM)",
+        "retrieval": "Offline chunk-vector search (Model2Vec potion-retrieval-32M, local index)",
         "caching": "Two-Tier (24h Query Cache + Permanent URL Content Cache)",
         "offline_mode": OFFLINE_MODE,
         "offline_records": search_cache.get_url_cache_stats()["total_permanent_urls"],
@@ -931,7 +834,7 @@ async def api_health():
         "cpu_cores": os.cpu_count(),
         "default_max_wait_seconds": 4.0,
         "evaluation_dataset": "Enabled (JSONL export)",
-        "hf_backup_repo": "ghanaopenai/ghana-search-corpus",
+        "index_repo": "ghanaopenai/ghana-search-index",
         "organization": "Ghana Open AI",
         "endpoints": {
             "mcp_sse": "/mcp/sse",

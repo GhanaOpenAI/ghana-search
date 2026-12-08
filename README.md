@@ -311,3 +311,27 @@ Ghana Search is developed and maintained by **[Ghana Open AI](https://github.com
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.
+
+
+## Offline-First (No Web Calls)
+
+Ghana Search runs fully offline at query time using a local chunk-vector index (`minishlab/potion-retrieval-32M`, Model2Vec) plus local Ghana DBs. No online search/API calls are made during retrieval.
+
+Index files (hosted on Hugging Face, not in Git): `chunk_index.npy`, `chunk_index_ids.npz`, `chunk_index_meta.db`.
+
+```bash
+pip install -r requirements.txt
+python -m spacy download en_core_web_sm
+python scripts/build_chunk_index.py download-index --repo ghanaopenai/ghana-search-index --out-dir ghana_mcp/data
+python3 -m ghana_mcp.server          # HTTP/SSE MCP
+python3 -m ghana_mcp.server --stdio  # stdio MCP
+```
+
+Maintainer update flow:
+```bash
+python scripts/build_chunk_index.py download-corpus --repo ghanaopenai/ghana-search-corpus
+python scripts/build_chunk_index.py build --corpus ghana_mcp/data/ghana_search_corpus.jsonl
+python scripts/build_chunk_index.py push-index --repo ghanaopenai/ghana-search-index
+```
+
+Query results return top-scoring chunks (multiple chunks from the same source doc are allowed); default top_k is 50.

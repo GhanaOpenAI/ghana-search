@@ -8,3 +8,5 @@ spacy>=3.7.0
 sse-starlette>=2.0.0
 huggingface_hub>=0.20.0
 curl_cffi>=0.7.0
+numpy>=1.26.0
+model2vec>=0.4.0
